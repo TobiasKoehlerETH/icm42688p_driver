@@ -5,8 +5,4 @@ target = "thumbv6m-none-eabi"
 runner = "probe-rs run --chip STM32G031F8"
 rustflags = [
   "-C", "link-arg=-Tlink.x",
-  "-C", "link-arg=-Tdefmt.x",
 ]
-
-[env]
-DEFMT_LOG = "info,embassy_stm32=warn"
