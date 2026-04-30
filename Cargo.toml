@@ -1,0 +1,24 @@
+[package]
+name = "icm42688p_minimal_firmware"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7.5"
+embassy-executor = { version = "0.10.0", features = ["executor-thread", "platform-cortex-m"] }
+embassy-stm32 = { version = "0.6.0", features = ["memory-x", "stm32g031f8", "time", "time-driver-tim2"] }
+embassy-sync = "0.8.0"
+embassy-time = { version = "0.5.1", features = ["tick-hz-1_000_000"] }
+panic-halt = "1.0.0"
+portable-atomic = { version = "1.13.1", features = ["critical-section"] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+codegen-units = 1
+debug = 2
+lto = "fat"
+opt-level = "z"
+panic = "abort"
