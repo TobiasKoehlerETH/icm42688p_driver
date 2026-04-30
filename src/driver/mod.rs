@@ -2,9 +2,9 @@
 //!
 //! Scope is intentionally narrow: configure the device for accel-only
 //! operation against an external 32 kHz CLKIN, expose the full-scale
-//! range as a typed enum, and provide a 6-byte burst read of the live
-//! accel registers. Mirrors the slice of the C++ template that this
-//! firmware actually uses.
+//! range as a typed enum, and provide FIFO burst helpers for accel
+//! streaming. Mirrors the slice of the C++ template that this firmware
+//! actually uses.
 
 #![allow(dead_code)]
 
@@ -105,6 +105,8 @@ impl Icm42688p {
         self.set_accel_fs_odr(fs, odr)?;
 
         self.write_reg(GYRO_ACCEL_CONFIG0, 0x00)?;
+        self.write_reg(FIFO_CONFIG1, 0x01)?;
+        self.update_reg(FIFO_CONFIG, 0xC0, 0x40)?;
 
         self.write_reg(PWR_MGMT0, 0x23)?;
         Timer::after(Duration::from_micros(250)).await;
@@ -144,6 +146,16 @@ impl Icm42688p {
         self.i2c
             .blocking_write_read(self.addr, &[ACCEL_DATA_X1], &mut raw)?;
         Ok([raw[1], raw[0], raw[3], raw[2], raw[5], raw[4]])
+    }
+
+    pub fn read_fifo_count(&mut self) -> Result<u16, Error> {
+        let high = self.read_reg(FIFO_COUNTH)?;
+        let low = self.read_reg(FIFO_COUNTL)?;
+        Ok(u16::from_be_bytes([high, low]))
+    }
+
+    pub fn read_fifo_bytes(&mut self, buf: &mut [u8]) -> Result<(), Error> {
+        self.i2c.blocking_write_read(self.addr, &[FIFO_DATA], buf)
     }
 
     fn read_reg(&mut self, reg: u8) -> Result<u8, Error> {

@@ -3,8 +3,6 @@
 
 mod driver;
 
-use core::fmt::{self, Write};
-
 use embassy_executor::Spawner;
 use embassy_stm32::gpio::{OutputType, Speed};
 use embassy_stm32::i2c::{self, I2c};
@@ -15,6 +13,8 @@ use embassy_stm32::timer::low_level::CountingMode;
 use embassy_stm32::timer::simple_pwm::{PwmPin, SimplePwm};
 use embassy_stm32::usart::{self, Uart, UartTx};
 use embassy_stm32::{bind_interrupts, dma, peripherals};
+use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
+use embassy_sync::channel::Channel;
 use embassy_time::Timer;
 use panic_halt as _;
 
@@ -30,45 +30,26 @@ type UartTxDma = UartTx<'static, Async>;
 
 // === Tunables =============================================================
 /// Accelerometer full-scale range. Change to AccelFs::Gpm{2,4,8,16}.
-const ACCEL_FS: AccelFs = AccelFs::Gpm16;
-/// Accelerometer ODR. Hot path expects 32 kHz.
-const ACCEL_ODR: AccelOdr = AccelOdr::Odr32k;
+const ACCEL_FS: AccelFs = AccelFs::Gpm2;
+/// Accelerometer ODR. FIFO trial targets 8 kHz with 32 kHz CLKIN.
+const ACCEL_ODR: AccelOdr = AccelOdr::Odr8k;
 // =========================================================================
 
-struct LineBuf {
-    bytes: [u8; 128],
-    len: usize,
+const FRAME_SAMPLES: usize = 50;
+const SAMPLE_BYTES: usize = 6;
+const FRAME_HEADER_BYTES: usize = 4;
+const FRAME_BYTES: usize = FRAME_HEADER_BYTES + FRAME_SAMPLES * SAMPLE_BYTES;
+const FIFO_PACKET_BYTES: usize = 8;
+const FIFO_FRAME_BYTES: usize = FRAME_SAMPLES * FIFO_PACKET_BYTES;
+const FIFO_HEADER_MSG: u8 = 0x80;
+const FIFO_HEADER_ACCEL: u8 = 0x40;
+
+#[derive(Clone, Copy)]
+struct Frame {
+    bytes: [u8; FRAME_BYTES],
 }
 
-impl LineBuf {
-    fn new() -> Self {
-        Self {
-            bytes: [0; 128],
-            len: 0,
-        }
-    }
-
-    fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-
-    fn clear(&mut self) {
-        self.len = 0;
-    }
-}
-
-impl Write for LineBuf {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let remaining = self.bytes.len().saturating_sub(self.len);
-        if s.len() > remaining {
-            return Err(fmt::Error);
-        }
-
-        self.bytes[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
-        self.len += s.len();
-        Ok(())
-    }
-}
+static FRAMES: Channel<ThreadModeRawMutex, Frame, 2> = Channel::new();
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
@@ -105,7 +86,7 @@ async fn main(spawner: Spawner) {
     let i2c = I2c::new_blocking(p.I2C2, p.PA11, p.PA12, i2c_config);
 
     let mut uart_config = usart::Config::default();
-    uart_config.baudrate = 115_200;
+    uart_config.baudrate = 921_600;
     uart_config.assume_noise_free = true;
     let uart = Uart::new(
         p.USART1,
@@ -117,45 +98,83 @@ async fn main(spawner: Spawner) {
         uart_config,
     )
     .unwrap();
-    let (mut tx, _rx) = uart.split();
+    let (tx, _rx) = uart.split();
 
     let mut imu = Icm42688p::new(i2c, I2C_ADDR_DEFAULT);
     imu.init(ACCEL_FS, ACCEL_ODR)
         .await
         .expect("ICM42688P init failed");
 
-    let _ = spawner;
-    write_line(&mut tx, b"ICM42688P accel output @ 1 Hz\r\n").await;
+    spawner.spawn(sampler_task(imu).unwrap());
+    spawner.spawn(uart_task(tx).unwrap());
 
-    let mut line = LineBuf::new();
     loop {
-        line.clear();
-        match imu.read_accel_le() {
-            Ok(bytes) => {
-                let ax = i16::from_le_bytes([bytes[0], bytes[1]]);
-                let ay = i16::from_le_bytes([bytes[2], bytes[3]]);
-                let az = i16::from_le_bytes([bytes[4], bytes[5]]);
-                let lsb_per_g = ACCEL_FS.lsb_per_g() as i32;
-                let ax_mg = ax as i32 * 1000 / lsb_per_g;
-                let ay_mg = ay as i32 * 1000 / lsb_per_g;
-                let az_mg = az as i32 * 1000 / lsb_per_g;
-
-                let _ = writeln!(
-                    line,
-                    "ax={} ay={} az={} ax_mg={} ay_mg={} az_mg={}\r",
-                    ax, ay, az, ax_mg, ay_mg, az_mg
-                );
-            }
-            Err(_) => {
-                let _ = writeln!(line, "imu_read_error\r");
-            }
-        }
-
-        write_line(&mut tx, line.as_bytes()).await;
         Timer::after_secs(1).await;
     }
 }
 
-async fn write_line(tx: &mut UartTxDma, bytes: &[u8]) {
-    let _ = tx.write(bytes).await;
+#[embassy_executor::task]
+async fn sampler_task(mut imu: Icm42688p) {
+    let mut frame_seq = 0u16;
+    let mut frame = Frame {
+        bytes: [0; FRAME_BYTES],
+    };
+    let mut fifo = [0u8; FIFO_FRAME_BYTES];
+
+    loop {
+        frame.bytes[0] = 0xaa;
+        frame.bytes[1] = 0x55;
+        frame.bytes[2..4].copy_from_slice(&frame_seq.to_le_bytes());
+
+        let mut frame_samples = 0usize;
+        while frame_samples < FRAME_SAMPLES {
+            match imu.read_fifo_count() {
+                Ok(count) if count as usize >= FIFO_FRAME_BYTES => {}
+                Ok(_) => {
+                    Timer::after_micros(250).await;
+                    continue;
+                }
+                Err(_) => {
+                    Timer::after_micros(250).await;
+                    continue;
+                }
+            }
+
+            if imu.read_fifo_bytes(&mut fifo).is_err() {
+                Timer::after_micros(250).await;
+                continue;
+            }
+
+            for packet in fifo.chunks_exact(FIFO_PACKET_BYTES) {
+                if frame_samples >= FRAME_SAMPLES {
+                    break;
+                }
+
+                let header = packet[0];
+                if header & FIFO_HEADER_MSG != 0 || header & FIFO_HEADER_ACCEL == 0 {
+                    continue;
+                }
+
+                let offset = FRAME_HEADER_BYTES + frame_samples * SAMPLE_BYTES;
+                frame.bytes[offset..offset + SAMPLE_BYTES].copy_from_slice(&[
+                    packet[2], packet[1], packet[4], packet[3], packet[6], packet[5],
+                ]);
+                frame_samples += 1;
+            }
+        }
+
+        if FRAMES.try_send(frame).is_err() {
+            let _ = FRAMES.try_receive();
+            let _ = FRAMES.try_send(frame);
+        }
+        frame_seq = frame_seq.wrapping_add(1);
+    }
+}
+
+#[embassy_executor::task]
+async fn uart_task(mut tx: UartTxDma) {
+    loop {
+        let frame = FRAMES.receive().await;
+        let _ = tx.write(&frame.bytes).await;
+    }
 }
